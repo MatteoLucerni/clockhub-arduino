@@ -13,6 +13,7 @@
 
 # Auto-generated config header (built from .env by extra_scripts/load_env.py)
 src/config.h
+src/web_assets.h
 
 # =============================================================================
 # General
