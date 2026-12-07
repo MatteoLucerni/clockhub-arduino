@@ -83,6 +83,18 @@ static String queryParam(const String& line, const String& key) {
   return parseParam(line.substring(idx + 1), key + "=");
 }
 
+static bool intParam(const String& line, const String& key, long& out) {
+  String v = queryParam(line, key);
+  if (v.length() == 0 || v.length() > 9) return false;
+  unsigned int i = (v.charAt(0) == '-') ? 1 : 0;
+  if (i == v.length()) return false;
+  for (; i < v.length(); i++) {
+    if (!isDigit(v.charAt(i))) return false;
+  }
+  out = v.toInt();
+  return true;
+}
+
 static String jsonEscape(const String& s) {
   String out = "";
   out.reserve(s.length() + 8);
@@ -105,6 +117,7 @@ static const char* jsonBool(bool b) {
 }
 
 static const char* LOCKED_MSG = "Locked: an alarm is less than 1 hour away";
+static const char* CLOCK_MSG = "Clock not synced yet. Try again in a minute.";
 
 static String nextAlarmJson(unsigned long nowEpoch) {
   AlarmOccurrence next;
@@ -194,9 +207,10 @@ static String stateJson() {
 
 static bool alarmApi(const String& line, String& msg) {
   String op = queryParam(line, "op");
-  String whichVal = queryParam(line, "w");
-  int which = whichVal.toInt();
-  if (whichVal.length() == 0 || which < 0 || which >= SCHEDULE_COUNT) { msg = "Invalid request"; return false; }
+  long whichVal = -1;
+  if (!intParam(line, "w", whichVal) || whichVal < 0 || whichVal >= SCHEDULE_COUNT) { msg = "Invalid request"; return false; }
+  int which = (int)whichVal;
+  if (!timeClient.isTimeSet()) { msg = CLOCK_MSG; return false; }
   if (isScheduleLocked()) { msg = LOCKED_MSG; return false; }
 
   unsigned long nowEpoch = timeClient.getEpochTime();
@@ -205,11 +219,10 @@ static bool alarmApi(const String& line, String& msg) {
   String name = SCHEDULE_NAMES[which];
 
   if (op == "set") {
-    String hVal = queryParam(line, "h");
-    String mVal = queryParam(line, "m");
-    int h = hVal.toInt();
-    int m = mVal.toInt();
-    if (hVal.length() == 0 || mVal.length() == 0 || h < 0 || h > 23 || m < 0 || m > 59) { msg = "Invalid time"; return false; }
+    long hVal = -1, mVal = -1;
+    if (!intParam(line, "h", hVal) || !intParam(line, "m", mVal) || hVal < 0 || hVal > 23 || mVal < 0 || mVal > 59) { msg = "Invalid time"; return false; }
+    int h = (int)hVal;
+    int m = (int)mVal;
 
     if (queryParam(line, "s") == "next") {
       AlarmOccurrence target;
@@ -281,9 +294,8 @@ static bool alarmApi(const String& line, String& msg) {
 
 static bool settingApi(const String& line, String& msg) {
   String field = queryParam(line, "f");
-  String valStr = queryParam(line, "v");
-  if (field.length() == 0 || valStr.length() == 0) { msg = "Invalid request"; return false; }
-  long v = valStr.toInt();
+  long v = 0;
+  if (field.length() == 0 || !intParam(line, "v", v)) { msg = "Invalid request"; return false; }
 
   if (field == "sld") {
     sysConfig.fallingAsleepMinutes = (int)max(0L, v);
@@ -323,12 +335,18 @@ static bool oneShotApi(const String& line, String& msg) {
     return true;
   }
   if (op != "arm") { msg = "Invalid request"; return false; }
+  if (!timeClient.isTimeSet()) { msg = CLOCK_MSG; return false; }
 
   if (isScheduleLocked()) { msg = LOCKED_MSG; return false; }
   // !oneShot.armed guards against a stale page (e.g. a second tab still
   // showing the arm form) silently clobbering an already-armed one-shot.
   if (oneShot.armed) { msg = "A one-shot alarm is already armed"; return false; }
-  int totalMin = queryParam(line, "h").toInt() * 60 + queryParam(line, "m").toInt();
+  long hours = 0, minutes = 0;
+  if (!intParam(line, "h", hours) || !intParam(line, "m", minutes) || hours < 0 || hours > 23 || minutes < 0 || minutes > 59) { msg = "Use 0-23 hours and 0-59 minutes"; return false; }
+  long lightLead = oneShot.lightLeadMinutes, blindLead = oneShot.blindLeadMinutes;
+  if ((queryParam(line, "lead").length() > 0 && !intParam(line, "lead", lightLead))
+      || (queryParam(line, "blead").length() > 0 && !intParam(line, "blead", blindLead))) { msg = "Invalid lead time"; return false; }
+  long totalMin = hours * 60L + minutes;
   bool pE = queryParam(line, "pen") == "1";
   bool lE = queryParam(line, "len") == "1";
   bool bE = queryParam(line, "ben") == "1";
@@ -340,10 +358,8 @@ static bool oneShotApi(const String& line, String& msg) {
   oneShot.pumpEnabled  = pE;
   oneShot.lightEnabled = lE;
   oneShot.blindEnabled = bE;
-  String lLead = queryParam(line, "lead");
-  String bLead = queryParam(line, "blead");
-  if (lLead.length() > 0) oneShot.lightLeadMinutes = (int)max(0L, lLead.toInt());
-  if (bLead.length() > 0) oneShot.blindLeadMinutes = (int)max(0L, bLead.toInt());
+  oneShot.lightLeadMinutes = (int)max(0L, lightLead);
+  oneShot.blindLeadMinutes = (int)max(0L, blindLead);
   oneShot.pumpDone = oneShot.lightDone = oneShot.blindDone = false;
   saveOneShot();
   msg = "One-shot armed for " + formatEpochTime(oneShot.triggerEpoch);
@@ -410,11 +426,11 @@ static bool blindApi(const String& line, String& msg) {
   }
 
   if (op == "pos") {
-    String posVal = queryParam(line, "pos");
-    if (posVal.length() == 0) { msg = "Invalid request"; return false; }
+    long posVal = -1;
+    if (!intParam(line, "pos", posVal)) { msg = "Invalid request"; return false; }
     blindManualActive    = false;
     blindManualDirection = 0;
-    blindPositionPct     = constrain(posVal.toInt(), 0, 100);
+    blindPositionPct     = (int)constrain(posVal, 0L, 100L);
     saveBlindPosition();
     msg = blindPositionPct == 0 ? "Position set to closed" : "Position set to open";
     return true;

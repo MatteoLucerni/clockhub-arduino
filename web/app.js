@@ -327,6 +327,9 @@ function osLabel() {
 }
 
 function arm(btn) {
+  const h = parseInt($('osH').value, 10) || 0;
+  const m = parseInt($('osM').value, 10) || 0;
+  if (h < 0 || h > 23 || m < 0 || m > 59) { toast('Use 0-23 hours and 0-59 minutes'); return; }
   if (osTotal() <= 0) { toast('Set a delay first'); return; }
   if (!$('ospen').checked && !$('oslen').checked && !$('osben').checked) { toast('Turn on at least one action'); return; }
   const q = '&h=' + (parseInt($('osH').value, 10) || 0) + '&m=' + (parseInt($('osM').value, 10) || 0)
@@ -517,6 +520,7 @@ function render() {
   lockable('fw-apply', fw.applyLock);
   $('fw-note').hidden = !fw.note;
   $('fw-note').textContent = fw.note;
+  tick();
 }
 
 function tick() {
@@ -603,7 +607,6 @@ function init() {
   });
   wire();
   render();
-  tick();
   setInterval(tick, 1000);
   schedulePoll();
 }

@@ -239,6 +239,8 @@ void runAlarmLogic() {
     return;
   }
 
+  if (!timeClient.isTimeSet()) return;
+
   unsigned long nowEpoch = timeClient.getEpochTime();
   expireAlarmOverrides(nowEpoch);
 

@@ -63,8 +63,10 @@ src/network.h/.cpp     DuckDNS, VoiceMonkey/Alexa announcements, WiFi setup
 src/scheduler.h/.cpp   nextOccurrence(), nextAlarm(), releaseAlarmOverride(),
                        isScheduleLocked(), isBlindClosingLocked(), runAlarmLogic(),
                        runOneShotLogic() (see "Weekly alarms" / "One-shot alarm")
-src/web_server.h/.cpp  handleWebRequest(), routes, dashboard renderers
-                       (DASHBOARD_CSS / DASHBOARD_JS, see "Dashboard")
+src/web_server.h/.cpp  handleWebRequest(), PIN page, HTML shell, gzipped assets,
+                       /api/* JSON endpoints (see "Dashboard")
+src/web_assets.h       AUTO-GENERATED, gitignored: gzipped web/app.css + web/app.js
+web/app.css, app.js    Dashboard UI source (edit these, not web_assets.h)
 src/ota_manager.h/.cpp OTA version check + apply (see "OTA" below)
 src/root_ca.h          CA cert for raw.githubusercontent.com (OTA downloads)
 src/config.h           AUTO-GENERATED, gitignored (see "Credentials" below)
@@ -77,6 +79,10 @@ src/config.h           AUTO-GENERATED, gitignored (see "Credentials" below)
 - `extra_scripts/load_env.py` runs pre-build and generates `src/config.h`
   (also gitignored) from `.env`, plus `FIRMWARE_VERSION` (git short SHA, or
   `FW_VERSION` env var set by CI, or `"dev"`).
+- `extra_scripts/build_web.py` also runs pre-build: it gzips `web/app.css` and
+  `web/app.js` into `src/web_assets.h` (byte arrays) and defines
+  `WEB_ASSETS_VERSION` from a hash of the **source** files (not the gzip output,
+  which differs between zlib versions, e.g. Windows vs CI).
 - **Never print, log, or commit the contents of `.env` or `src/config.h`.**
   When discussing the CI workflow's `DOTENV_CONTENTS` secret, never echo its
   value.
@@ -136,7 +142,11 @@ src/config.h           AUTO-GENERATED, gitignored (see "Credentials" below)
   `lastLightEpoch`/`lastBlindEpoch`/`lastPumpEpoch` (RAM). Skipped occurrences
   fire nothing (lead actions included); changed ones move the lead actions too.
   While `manualOverride` is on, weekly triggers are not evaluated (unchanged
-  pre-rework behavior).
+  pre-rework behavior). Nothing fires until `timeClient.isTimeSet()` (before
+  the first NTP sync the epoch counts from 1970).
+- Lead actions are **not** fired late: if "only the next alarm" is moved so
+  early that its light/blind trigger time has already passed, only the pump
+  rings (user decision, do not "fix").
 - Locks: `isScheduleLocked()` is true when the one-shot or the next
   non-skipped alarm is within `ALARM_LOCK_WINDOW_SEC` (1 h, also during the
   trigger minute), and sets `scheduleErrorMsg` ("Alarm at HH:MM") for the
@@ -144,11 +154,11 @@ src/config.h           AUTO-GENERATED, gitignored (see "Credentials" below)
   Skip / Change / Restore / turning schedules off: the user wants it so they
   can't dodge being woken up. `isBlindClosingLocked()` blocks blind Stop/Close/
   position fixes from 30 min before to 30 min after an alarm.
-- Routes (all redirect back to the dashboard and set `flashNotice`, shown as a
-  toast): `/ALARM_SET?w=0|1&s=next|all&h=&m=`, `/ALARM_SKIP?w=`,
-  `/ALARM_OFF?w=`, `/ALARM_ON?w=`, `/ALARM_RESTORE?w=` (Undo skip / Restore
-  changed time). `s=next` rejects a time that has already passed; `s=all` also
-  turns the schedule on and drops a one-time change (a skip is kept).
+- API (`alarmApi()`): `/api/alarm?op=set&w=0|1&s=next|all&h=&m=`,
+  `op=skip|off|on|restore&w=` (restore = Undo skip / Restore changed time).
+  `s=next` rejects a time that has already passed; `s=all` also turns the
+  schedule on and drops a one-time change (a skip is kept). All ops are
+  rejected while locked or before the first NTP sync.
 
 ## One-shot alarm
 
@@ -180,42 +190,65 @@ src/config.h           AUTO-GENERATED, gitignored (see "Credentials" below)
 - `isScheduleLocked()`/`isBlindClosingLocked()` check the one-shot's lock
   window first, independently of whether the weekly schedules are enabled, so
   the one-shot still locks settings/OTA when both schedules are off.
-- The dashboard "One-shot alarm" section has its own `<form>`/route
-  (`/ARM_ONESHOT`, `/CANCEL_ONESHOT`), separate from the settings autosave,
-  since arming is a distinct action from saving settings. `/ARM_ONESHOT` is
-  rejected while already armed (prevents a stale page/duplicate request from
-  silently clobbering a pending one-shot); `/CANCEL_ONESHOT` is a no-op when
-  not armed, and is never blocked by the lock it itself creates.
+- The one-shot has its own endpoint (`/api/oneshot?op=arm&h=&m=&pen=&len=
+  &lead=&ben=&blead=` / `op=cancel`), separate from the settings autosave,
+  since arming is a distinct action from saving settings. Arming is rejected
+  while already armed (prevents a stale page/duplicate request from silently
+  clobbering a pending one-shot), while locked, before the first NTP sync, and
+  outside 0-23 h / 0-59 min; cancel is a no-op when not armed, and is never
+  blocked by the lock it itself creates.
 
 ## Dashboard
 
+- **Architecture** (driven by measurements: the board sends only ~2-8 KB/s, a
+  full 28 KB server-rendered page took 4-16 s, a small request ~0.05-0.2 s):
+  - `GET /` (authenticated) returns a ~1.5 KB HTML shell with the initial state
+    embedded (`var P='pin=...',ST={...}`) and links `/app.css?v=` /
+    `/app.js?v=WEB_ASSETS_VERSION`.
+  - `/app.css` and `/app.js` are served **without auth**, gzipped from flash,
+    with `Cache-Control: public, max-age=31536000, immutable`, so the browser
+    downloads them once per asset version.
+  - `web/app.js` builds the whole UI client-side and re-renders from state.
+    Every action is a `GET /api/...` returning
+    `{"ok":bool,"msg":"...","state":{...}}` (`stateJson()`); no redirects or
+    page reloads. Endpoints: `/api/state`, `/api/alarm`, `/api/set`,
+    `/api/oneshot`, `/api/blind?op=open|close|stop|pos&pos=`,
+    `/api/pump?op=start|stop`, `/api/ota?op=check|dismiss`. Unauthenticated
+    API calls get `401` JSON (the client then goes to `/`). `/OTA_APPLY` stays
+    a full-page navigation, `/CHECK_LOCK` stays for its reconnect page.
+  - Every integer query parameter goes through `intParam()`, which rejects
+    anything that is not an integer (`toInt()` silently turned `abc` into 0).
+  - The dashboard-load OTA re-check (`deferredOtaRecheck`) runs **after** the
+    shell response is sent and the socket closed, not before.
+- **Feedback rules** (user decision): the tapped button shows a spinner and the
+  other sheet options are disabled; a sheet closes only after the board
+  confirms (`sheetCall()`), otherwise it shows the error inline with retry.
+  Requests time out after 10 s (25 s for the OTA check) and are serialized
+  through one client-side queue (`call()`). Settings switches/numbers update
+  immediately and are reverted from the returned state if refused; fields being
+  edited or with a pending save are never overwritten by a refresh.
+- **Live state**: `/api/state` every 15 s (2 s while the blind moves), right
+  away when the tab becomes visible again, and 5 s after an alarm is due. Two
+  failed refreshes in a row show the "ClockHub is not responding" banner.
 - iOS Clock / Settings look: "Next alarm" hero card (time, live countdown,
   Light/Blind/Pump chips, Change / Skip, Restore / Undo notes), Weekdays and
   Weekend rows (tap the time to edit, switch to turn on/off), then collapsible
   sections grouped as One-shot alarm, DEVICES (Blind, Pump) and SETTINGS
   (Wake-up actions, Blind motor, Sleep cycles, Firmware). Light/dark theme via
-  `prefers-color-scheme` CSS variables.
-- Sections start **collapsed** and show a summary in their header; which ones
-  are open is remembered in `localStorage` (`open`), and the scroll position is
-  restored via `sessionStorage` after any navigation (actions redirect, and the
-  `/CHECK_LOCK` poll reloads the page when the lock state changes).
+  `prefers-color-scheme` CSS variables. Sections start **collapsed**, show a
+  summary in their header, and the open ones are remembered in `localStorage`
+  (`open`).
 - Two-choice dialogs ("Only Tue 8 Dec" vs "Every weekday", "Skip only ..." vs
-  "Turn off all weekdays") and confirmations are JS bottom **action sheets**
-  (`sheet()` / `ask()` in `DASHBOARD_JS`), not `confirm()`. Editing from the
-  hero card highlights "next only"; editing from a schedule row highlights the
-  whole schedule. The time field is a native `<input type="time">` (iOS wheel).
-- Per-schedule data for the sheets is emitted as the JS array `S` by
-  `renderScheduleScriptData()`, together with `NOW` (server epoch), `P` (pin
-  param), `LOCK` and `FLASH`. `flashNotice` and every string embedded in that
-  script are single-quoted JS: never put an apostrophe in them.
-- Settings **autosave** (no Save button): `GET /SET?f=<field>&v=<int>` returns
-  `text/plain` `OK` / `LOCKED` / `ERR` and is handled in `handleWebRequest()`
-  before `handleRoutes()` (no redirect). Fields: `pen`, `len`, `ben`, `dur`,
+  "Turn off all weekdays") and confirmations are bottom **action sheets**
+  (`sheet()` / `ask()`), not `confirm()`. Editing from the hero card highlights
+  "next only"; editing from a schedule row highlights the whole schedule. The
+  time field is a native `<input type="time">` (iOS wheel).
+- Settings fields for `/api/set?f=<field>&v=<int>`: `pen`, `len`, `ben`, `dur`,
   `lead`, `blead`, `bopen`, `bclose`, `p0`-`p5`, `sld`; all are rejected while
-  locked except `sld` (falling-asleep minutes). Switches save on toggle, numbers
-  on `change`.
-- The sleep-cycle calculator runs client-side (default wake time = next
-  alarm). `/SAVE_ALL`, `/SET_SLEEP_DELAY` and `/CALC_BED` no longer exist.
+  locked except `sld` (falling-asleep minutes).
+- The sleep-cycle calculator runs client-side (default wake time = next alarm).
+- Server strings reach the UI only through JSON (`jsonStr()` escapes them) and
+  are inserted with `textContent`, never `innerHTML`.
 
 ## Conventions
 
@@ -227,6 +260,5 @@ src/config.h           AUTO-GENERATED, gitignored (see "Credentials" below)
   reverting).
 - Toggle-style boolean settings (Weekdays/Weekend on, Pump/Light/Blind
   enabled, one-shot actions) use the `.sw` iOS switch (`<input type="checkbox"
-  class="sw" role="switch">`), built via the
-  `toggleSwitch(name, checked, disabled, extraAttrs)` helper. Number settings
-  use `numberRow()`, collapsible sections use `sectionStart()` / `sectionEnd()`.
+  class="sw" role="switch">`), built in `web/app.js` via `swRow()`. Number
+  settings use `numRow()`, collapsible sections use `sec()`.

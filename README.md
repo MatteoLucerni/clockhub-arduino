@@ -22,6 +22,9 @@ The device runs a local, iPhone-style web dashboard for alarm configuration, tri
 - iOS-style dashboard: "Next alarm" card with live countdown, collapsible
   sections with summaries, bottom action sheets, automatic light/dark theme,
   settings saved as you change them
+- Fast on the board's slow WiFi link: a tiny HTML page plus gzipped CSS/JS
+  cached by the browser, actions sent in the background with a spinner until
+  the board confirms, and automatic refresh every 15 seconds
 - Wireless firmware updates ("OneTap OTA") with an update-available badge on
   the dashboard
 - Static LAN IP for reliable local access
@@ -89,7 +92,7 @@ The `.env` file is gitignored and will never be committed.
 pio run --target upload
 ```
 
-On every build, `extra_scripts/load_env.py` reads `.env` and auto-generates `src/config.h`. You never need to edit `config.h` manually.
+On every build, `extra_scripts/load_env.py` reads `.env` and auto-generates `src/config.h`, and `extra_scripts/build_web.py` gzips `web/app.css` and `web/app.js` into `src/web_assets.h`. You never need to edit either generated file manually: change the dashboard in `web/`.
 
 ### 4. Access the web interface
 
@@ -108,6 +111,9 @@ Open a browser and navigate to the IP address you set in `ARDUINO_IP`. Enter you
 - **Schedule rows**: tap a time to change it, use the switch to turn a schedule
   on or off. Turning a schedule off asks the same "only next" or "all" question.
 - Only one day per schedule can be skipped or changed at a time.
+- Moving only the next alarm earlier than its light/blind lead time means those
+  actions are skipped for that day; the pump still rings.
+- Alarms do not fire until the board has synced its clock (NTP) after a restart.
 - **Lock window**: from 1 hour before an alarm until it has rung, alarms and
   settings cannot be changed, skipped or turned off. The blind cannot be
   stopped, closed or re-positioned from 30 minutes before to 30 minutes after
@@ -138,7 +144,11 @@ clockhub-arduino/
 ├── platformio.ini
 ├── README.md
 ├── extra_scripts/
-│   └── load_env.py           # Reads .env, generates src/config.h + FIRMWARE_VERSION
+│   ├── load_env.py           # Reads .env, generates src/config.h + FIRMWARE_VERSION
+│   └── build_web.py          # Gzips web/ assets into src/web_assets.h
+├── web/
+│   ├── app.css               # Dashboard styles
+│   └── app.js                # Dashboard UI (renders from the JSON state)
 ├── tools/
 │   └── ota_tools/             # Vendored .bin -> .ota conversion tools (used by CI)
 ├── .github/workflows/
@@ -153,33 +163,35 @@ clockhub-arduino/
     ├── time_utils.h / .cpp   # formatTime(), date helpers, Italy DST offset
     ├── network.h / .cpp      # updateDuckDNS(), triggerVoiceMonkey(), setupWiFi()
     ├── scheduler.h / .cpp    # alarm occurrences, lock windows, runAlarmLogic(), runOneShotLogic()
-    ├── web_server.h / .cpp   # HTTP server, route dispatch, dashboard HTML/CSS/JS
+    ├── web_server.h / .cpp   # HTTP server, PIN page, HTML shell, assets, JSON API
+    ├── web_assets.h          # Auto-generated gzipped dashboard assets (gitignored)
     ├── ota_manager.h / .cpp  # OTA version check + apply ("OneTap" updates)
     └── root_ca.h             # CA cert for raw.githubusercontent.com (OTA downloads)
 ```
 
 ## Web Interface Endpoints
 
-| Endpoint                                       | Description                                                                                       |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `/`                                            | PIN page (unauthenticated) or main dashboard (with valid `pin=` param or cookie)                  |
-| `/LOGIN`                                       | Validate PIN and redirect to the dashboard                                                        |
-| `/ALARM_SET?w=0\|1&s=next\|all&h=&m=`          | Change the time of only the next alarm (`next`) or of the whole schedule (`all`, also turns it on) |
-| `/ALARM_SKIP?w=0\|1`                           | Skip only the next alarm of a schedule                                                            |
-| `/ALARM_OFF?w=0\|1` / `/ALARM_ON?w=0\|1`        | Turn a schedule off / on                                                                          |
-| `/ALARM_RESTORE?w=0\|1`                        | Undo a skip or a one-time change                                                                  |
-| `/SET?f=<field>&v=<value>`                     | Save a single setting (used by the dashboard autosave); replies `OK`, `LOCKED` or `ERR`           |
-| `/ARM_ONESHOT`                                 | Arm the one-shot alarm: hours/minutes from now, pump/light/blind flags, light/blind lead times    |
-| `/CANCEL_ONESHOT`                              | Disarm the one-shot alarm (always allowed, even during its own lock window)                       |
-| `/TOGGLE`                                      | Manual pump on/off override                                                                       |
-| `/BLIND_OPEN` / `/BLIND_CLOSE` / `/BLIND_STOP` | Manual blind control                                                                              |
-| `/BLIND_FORCE_POS?pos=0\|100`                  | Reset the tracked blind position without moving the motor                                         |
-| `/CHECK_LOCK`                                  | Lock state query (`0` or `1`, used by dashboard JS polling)                                       |
-| `/OTA_CHECK`                                   | Force an immediate check for a new firmware version                                               |
-| `/OTA_APPLY`                                   | Download, verify and apply the latest OTA firmware, then reboot                                   |
-| `/OTA_DISMISS`                                 | Clear an OTA error message                                                                        |
+| Endpoint                                              | Description                                                                                         |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `/`                                                   | PIN page (unauthenticated) or the dashboard shell with the current state embedded                  |
+| `/LOGIN`                                              | Validate PIN and redirect to the dashboard                                                          |
+| `/app.css`, `/app.js`                                 | Gzipped dashboard assets, cached by the browser per version (no auth needed)                       |
+| `/api/state`                                          | Current state as JSON                                                                               |
+| `/api/alarm?op=set&w=0\|1&s=next\|all&h=&m=`          | Change only the next alarm (`next`) or the whole schedule (`all`, also turns it on)                |
+| `/api/alarm?op=skip\|off\|on\|restore&w=0\|1`         | Skip the next alarm, turn a schedule off/on, undo a skip or a one-time change                     |
+| `/api/set?f=<field>&v=<integer>`                      | Save one setting (dashboard autosave)                                                               |
+| `/api/oneshot?op=arm&h=&m=&pen=&len=&lead=&ben=&blead=` | Arm the one-shot alarm (0-23 h, 0-59 min from now)                                                |
+| `/api/oneshot?op=cancel`                              | Disarm the one-shot alarm (always allowed, even during its own lock window)                        |
+| `/api/blind?op=open\|close\|stop`                     | Manual blind control                                                                                |
+| `/api/blind?op=pos&pos=0\|100`                         | Reset the tracked blind position without moving the motor                                           |
+| `/api/pump?op=start\|stop`                             | Manual pump on/off                                                                                  |
+| `/api/ota?op=check\|dismiss`                           | Check for a new firmware version now / clear an OTA error                                           |
+| `/OTA_APPLY`                                          | Download, verify and apply the latest OTA firmware, then reboot                                     |
+| `/CHECK_LOCK`                                         | Lock state (`0` or `1`), used by the firmware-update page to detect the reboot                      |
 
-`w=0` is the Weekdays schedule, `w=1` the Weekend schedule.
+`w=0` is the Weekdays schedule, `w=1` the Weekend schedule. Every `/api/*` call
+answers `{"ok": true|false, "msg": "...", "state": {...}}`; without a valid PIN
+(cookie or `pin=` parameter) it answers `401`.
 
 ### PIN authentication
 

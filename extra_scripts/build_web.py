@@ -32,7 +32,7 @@ def generate_web_assets(env_obj):
         with open(os.path.join(web_dir, filename), "rb") as f:
             raw = f.read()
         packed = gzip.compress(raw, compresslevel=9, mtime=0)
-        digest.update(packed)
+        digest.update(raw)
         blocks.append(to_c_array(name, packed))
         print("[build_web.py] %s: %d bytes -> %d bytes gzipped" % (filename, len(raw), len(packed)))
 
