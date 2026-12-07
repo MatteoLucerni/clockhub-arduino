@@ -2,6 +2,7 @@
 #include "globals.h"
 #include "network.h"
 #include "storage.h"
+#include "time_utils.h"
 #include <Arduino.h>
 
 // direction: 1 = open (backward), -1 = close (forward), 0 = stop
@@ -80,39 +81,79 @@ int currentBlindPosition() {
   return constrain(pos, 0, 100);
 }
 
+AlarmSchedule& alarmSchedule(int which) {
+  return which == SCHEDULE_WEEKEND ? sysConfig.weekend : sysConfig.weekday;
+}
+
+static bool scheduleRunsOn(int which, int dayOfWeek) {
+  bool weekend = (dayOfWeek == 0 || dayOfWeek == 6);
+  return which == SCHEDULE_WEEKEND ? weekend : !weekend;
+}
+
+bool nextOccurrence(int which, unsigned long afterEpoch, bool includeSkipped, AlarmOccurrence& out) {
+  const AlarmSchedule& sched = alarmSchedule(which);
+  const AlarmOverride& ov = alarmOverrides.entries[which];
+  long firstDay = epochDayNumber(afterEpoch);
+  for (int i = 0; i < 9; i++) {
+    long day = firstDay + i;
+    if (!scheduleRunsOn(which, dayOfWeekFromDayNumber(day))) continue;
+    bool hasOverride = ov.active && ov.dayNumber == day;
+    bool changed = hasOverride && !ov.skip;
+    bool skipped = hasOverride && ov.skip;
+    if (!hasOverride && day == alarmOverrides.quietDay[which]) continue;
+    int h = changed ? ov.hour : sched.hour;
+    int m = changed ? ov.minute : sched.minute;
+    unsigned long epoch = (unsigned long)day * 86400UL + (unsigned long)h * 3600UL + (unsigned long)m * 60UL;
+    if (epoch <= afterEpoch) continue;
+    if (skipped && !includeSkipped) continue;
+    out = {which, epoch, day, h, m, changed, skipped};
+    return true;
+  }
+  return false;
+}
+
+bool nextAlarm(unsigned long afterEpoch, AlarmOccurrence& out) {
+  bool found = false;
+  for (int w = 0; w < SCHEDULE_COUNT; w++) {
+    if (!alarmSchedule(w).enabled) continue;
+    AlarmOccurrence occ;
+    if (!nextOccurrence(w, afterEpoch, false, occ)) continue;
+    if (!found || occ.epoch < out.epoch) {
+      out = occ;
+      found = true;
+    }
+  }
+  return found;
+}
+
+static void startBlindOpenRun() {
+  int startPos  = (blindPositionPct == -1) ? 0 : blindPositionPct;
+  int remainPct = 100 - startPos;
+  if (remainPct > 0) {
+    blindRunStartPos     = startPos;
+    blindManualActive    = true;
+    blindManualDirection = 1;
+    blindRunStartMs      = millis();
+    blindRunFullMs       = (unsigned long)sysConfig.blindOpenDuration * 1000UL;
+    blindRunTotalMs      = blindRunFullMs * (unsigned long)remainPct / 100UL;
+  }
+}
+
 bool isScheduleLocked() {
+  unsigned long nowEpoch = timeClient.getEpochTime();
+
   if (oneShot.armed) {
-    long secsUntil = (long)oneShot.triggerEpoch - (long)timeClient.getEpochTime();
-    if (secsUntil <= 3600) {
-      scheduleErrorMsg = "Some settings cannot be modified because the one-shot alarm is within 1 hour";
+    long secsUntil = (long)oneShot.triggerEpoch - (long)nowEpoch;
+    if (secsUntil <= (long)ALARM_LOCK_WINDOW_SEC) {
+      scheduleErrorMsg = "One-shot alarm at " + formatEpochTime(oneShot.triggerEpoch);
       return true;
     }
   }
 
-  if (!sysConfig.globalEnabled) return false;
-
-  int curDay = timeClient.getDay();
-  int curTotal = timeClient.getHours() * 60 + timeClient.getMinutes();
-
-  for (int checkDay = 0; checkDay < 7; checkDay++) {
-    if (!sysConfig.schedule[checkDay].active) continue;
-
-    int almTotal = sysConfig.schedule[checkDay].hour * 60 + sysConfig.schedule[checkDay].minute;
-    int minUntilAlarm;
-
-    if (checkDay == curDay) {
-      minUntilAlarm = almTotal - curTotal;
-      if (minUntilAlarm < 0) minUntilAlarm += 1440;
-    } else if (checkDay == ((curDay + 1) % 7)) {
-      minUntilAlarm = (1440 - curTotal) + almTotal;
-    } else {
-      continue;
-    }
-
-    if (minUntilAlarm <= 60) {
-      scheduleErrorMsg = "Some settings cannot be modified because an alarm is within 1 hour";
-      return true;
-    }
+  AlarmOccurrence occ;
+  if (nextAlarm(nowEpoch - ALARM_TRIGGER_WINDOW_SEC, occ) && occ.epoch <= nowEpoch + ALARM_LOCK_WINDOW_SEC) {
+    scheduleErrorMsg = "Alarm at " + formatTime(occ.hour, occ.minute);
+    return true;
   }
 
   return false;
@@ -127,36 +168,52 @@ bool isBlindClosingLocked() {
     }
   }
 
-  if (!sysConfig.globalEnabled) return false;
-
-  int curDay   = timeClient.getDay();
-  int curTotal = timeClient.getHours() * 60 + timeClient.getMinutes();
-
-  for (int checkDay = 0; checkDay < 7; checkDay++) {
-    if (!sysConfig.schedule[checkDay].active) continue;
-
-    int almTotal = sysConfig.schedule[checkDay].hour * 60 + sysConfig.schedule[checkDay].minute;
-    int minUntilAlarm;
-
-    if (checkDay == curDay) {
-      minUntilAlarm = almTotal - curTotal;
-      if (minUntilAlarm < 0) minUntilAlarm += 1440;
-      // Block within 30 min before OR after today's alarm
-      // (high value near 1440 means we just passed the alarm)
-      if (minUntilAlarm <= 30 || minUntilAlarm >= 1410) {
-        return true;
-      }
-    } else if (checkDay == ((curDay + 1) % 7)) {
-      minUntilAlarm = (1440 - curTotal) + almTotal;
-      // Block only within 30 min before next day's alarm
-      if (minUntilAlarm <= 30) {
-        return true;
-      }
+  unsigned long nowEpoch = timeClient.getEpochTime();
+  for (int w = 0; w < SCHEDULE_COUNT; w++) {
+    if (!alarmSchedule(w).enabled) continue;
+    AlarmOccurrence occ;
+    if (nextOccurrence(w, nowEpoch - BLIND_LOCK_WINDOW_SEC, false, occ) && occ.epoch <= nowEpoch + BLIND_LOCK_WINDOW_SEC) {
+      return true;
     }
   }
 
   return false;
 }
+
+static bool inTriggerWindow(unsigned long nowEpoch, unsigned long triggerEpoch) {
+  return nowEpoch >= triggerEpoch && nowEpoch - triggerEpoch < ALARM_TRIGGER_WINDOW_SEC;
+}
+
+static unsigned long overrideEpoch(int which) {
+  const AlarmOverride& ov = alarmOverrides.entries[which];
+  const AlarmSchedule& sched = alarmSchedule(which);
+  int h = ov.skip ? sched.hour : ov.hour;
+  int m = ov.skip ? sched.minute : ov.minute;
+  return (unsigned long)ov.dayNumber * 86400UL + (unsigned long)h * 3600UL + (unsigned long)m * 60UL;
+}
+
+void releaseAlarmOverride(int which, unsigned long nowEpoch) {
+  AlarmOverride& ov = alarmOverrides.entries[which];
+  if (!ov.active) return;
+  if (overrideEpoch(which) <= nowEpoch) alarmOverrides.quietDay[which] = ov.dayNumber;
+  ov.active = false;
+}
+
+static void expireAlarmOverrides(unsigned long nowEpoch) {
+  bool changed = false;
+  for (int w = 0; w < SCHEDULE_COUNT; w++) {
+    if (!alarmOverrides.entries[w].active) continue;
+    if (nowEpoch > overrideEpoch(w) + ALARM_TRIGGER_WINDOW_SEC * 2UL) {
+      releaseAlarmOverride(w, nowEpoch);
+      changed = true;
+    }
+  }
+  if (changed) saveAlarmOverrides();
+}
+
+static unsigned long lastPumpEpoch[SCHEDULE_COUNT]  = {0, 0};
+static unsigned long lastLightEpoch[SCHEDULE_COUNT] = {0, 0};
+static unsigned long lastBlindEpoch[SCHEDULE_COUNT] = {0, 0};
 
 void runAlarmLogic() {
   // Non-blocking blind motor state machine
@@ -179,69 +236,32 @@ void runAlarmLogic() {
 
   if (manualOverride) {
     digitalWrite(PUMP_PIN, HIGH);
-  } else {
-    int curDay   = timeClient.getDay();
-    int curTotal = timeClient.getHours() * 60 + timeClient.getMinutes();
-    int almTotal = sysConfig.schedule[curDay].hour * 60 + sysConfig.schedule[curDay].minute;
+    return;
+  }
 
-    // Light lead time
-    int lgtTotal = almTotal - sysConfig.lightLeadMinutes;
-    int lgtDay;
-    if (lgtTotal < 0) {
-      lgtDay = (curDay == 0) ? 6 : curDay - 1;
-      lgtTotal += 1440;
-    } else {
-      lgtDay = curDay;
+  unsigned long nowEpoch = timeClient.getEpochTime();
+  expireAlarmOverrides(nowEpoch);
+
+  for (int w = 0; w < SCHEDULE_COUNT; w++) {
+    if (!alarmSchedule(w).enabled) continue;
+    AlarmOccurrence occ;
+    if (!nextOccurrence(w, nowEpoch - ALARM_TRIGGER_WINDOW_SEC, false, occ)) continue;
+
+    unsigned long lightAt = occ.epoch - (unsigned long)sysConfig.lightLeadMinutes * 60UL;
+    if (sysConfig.lightEnabled && lastLightEpoch[w] != occ.epoch && inTriggerWindow(nowEpoch, lightAt)) {
+      triggerVoiceMonkey();
+      lastLightEpoch[w] = occ.epoch;
     }
 
-    // Blind lead time
-    int bldTotal = almTotal - sysConfig.blindLeadMinutes;
-    int bldDay;
-    if (bldTotal < 0) {
-      bldDay = (curDay == 0) ? 6 : curDay - 1;
-      bldTotal += 1440;
-    } else {
-      bldDay = curDay;
+    unsigned long blindAt = occ.epoch - (unsigned long)sysConfig.blindLeadMinutes * 60UL;
+    if (sysConfig.blindEnabled && !blindManualActive && lastBlindEpoch[w] != occ.epoch && inTriggerWindow(nowEpoch, blindAt)) {
+      startBlindOpenRun();
+      lastBlindEpoch[w] = occ.epoch;
     }
 
-    if (sysConfig.globalEnabled) {
-      // Trigger light (VoiceMonkey)
-      if (sysConfig.lightEnabled && sysConfig.schedule[lgtDay].active && curTotal == lgtTotal && !lightTriggered) {
-        triggerVoiceMonkey();
-        lightTriggered = true;
-      }
-
-      // Trigger blind opening (non-blocking: start the state machine)
-      if (sysConfig.blindEnabled && !blindManualActive && sysConfig.schedule[bldDay].active && curTotal == bldTotal && !blindTriggered) {
-        int startPos  = (blindPositionPct == -1) ? 0 : blindPositionPct;
-        int remainPct = 100 - startPos;
-        if (remainPct > 0) {
-          blindRunStartPos     = startPos;
-          blindManualActive    = true;
-          blindManualDirection = 1;
-          blindRunStartMs      = millis();
-          blindRunFullMs       = (unsigned long)sysConfig.blindOpenDuration * 1000UL;
-          blindRunTotalMs      = blindRunFullMs * (unsigned long)remainPct / 100UL;
-        }
-        blindTriggered = true;
-      }
-
-      // Trigger pump (water alarm)
-      if (sysConfig.pumpEnabled && sysConfig.schedule[curDay].active && curTotal == almTotal) {
-        if (!alarmTriggered) {
-          startPumpRun(sysConfig.runDuration);
-          alarmTriggered = true;
-        }
-      } else {
-        alarmTriggered = false;
-        if (curTotal != lgtTotal) lightTriggered = false;
-        if (curTotal != bldTotal) blindTriggered = false;
-      }
-    } else {
-      digitalWrite(PUMP_PIN, LOW);
-      alarmTriggered = false;
-      lightTriggered = false;
-      blindTriggered = false;
+    if (sysConfig.pumpEnabled && lastPumpEpoch[w] != occ.epoch && inTriggerWindow(nowEpoch, occ.epoch)) {
+      startPumpRun(sysConfig.runDuration);
+      lastPumpEpoch[w] = occ.epoch;
     }
   }
 }
@@ -259,22 +279,13 @@ void runOneShotLogic() {
 
   if (oneShot.blindEnabled && !oneShot.blindDone && !blindManualActive &&
       (long)oneShot.triggerEpoch - (long)oneShot.blindLeadMinutes * 60L - (long)nowEpoch <= 0) {
-    int startPos  = (blindPositionPct == -1) ? 0 : blindPositionPct;
-    int remainPct = 100 - startPos;
-    if (remainPct > 0) {
-      blindRunStartPos     = startPos;
-      blindManualActive    = true;
-      blindManualDirection = 1;
-      blindRunStartMs      = millis();
-      blindRunFullMs       = (unsigned long)sysConfig.blindOpenDuration * 1000UL;
-      blindRunTotalMs      = blindRunFullMs * (unsigned long)remainPct / 100UL;
-    }
+    startBlindOpenRun();
     oneShot.blindDone = true;
     saveOneShot();
   }
 
   // Skip (don't mark done) while a manual pump override is active, so the
-  // one-shot doesn't fight it for PUMP_PIN — it fires as soon as the
+  // one-shot doesn't fight it for PUMP_PIN, it fires as soon as the
   // override is lifted, since nowEpoch only ever moves forward.
   if (oneShot.pumpEnabled && !oneShot.pumpDone && !manualOverride && nowEpoch >= oneShot.triggerEpoch) {
     startPumpRun(sysConfig.runDuration);

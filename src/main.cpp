@@ -26,12 +26,9 @@ WiFiUDP      ntpUDP;
 NTPClient    timeClient(ntpUDP, "pool.ntp.org", 0);
 
 Config sysConfig;
-bool   alarmTriggered = false;
-bool   lightTriggered = false;
 bool   manualOverride = false;
 String scheduleErrorMsg = "";
 String pendingAnnounceMsg = "";
-bool   blindTriggered = false;
 bool   blindManualActive = false;
 int    blindManualDirection = 0;
 unsigned long blindRunStartMs = 0;
@@ -41,10 +38,7 @@ int    blindRunStartPos = 0;
 int    blindPositionPct = -1;
 
 OneShotAlarm oneShot;
-
-int  targetWakeH = 8;
-int  targetWakeM = 30;
-bool showBedTimes = false;
+AlarmOverrides alarmOverrides;
 
 unsigned long lastDuckDNSUpdate = 0;
 int           currentUTCOffset  = 3600;
@@ -75,6 +69,7 @@ void setup() {
   loadConfig();
   loadBlindPosition();
   loadOneShot();
+  loadAlarmOverrides();
   setupWiFi();
   updateDuckDNS();
   lastDuckDNSUpdate = millis();

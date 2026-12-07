@@ -132,7 +132,7 @@ bool startOtaUpdate() {
   // Blocking download: a single AT+OTADOWNLOAD that returns only once the whole
   // .ota has been written to OTA_DOWNLOAD_PATH on the co-processor's storage
   // (modem-side EXTENDED_MODEM_TIMEOUT = 60s, no polling). Passing the destination
-  // path is mandatory — without it the download has no storage target, returns
+  // path is mandatory, without it the download has no storage target, returns
   // Error::Modem (-26) and wedges the modem. We use the blocking call (vs the
   // non-blocking startDownload/downloadProgress) because the dashboard already warns
   // about a ~1 min freeze; on failure it returns a clean error code.

@@ -44,17 +44,42 @@ String formatTime(int h, int m) {
   return String(buffer);
 }
 
-String getWakeTime(float hoursFromNow) {
-  int totalMinToAdd = (int)(hoursFromNow * 60) + sysConfig.fallingAsleepMinutes;
-  int currentTotalMin = (timeClient.getHours() * 60) + timeClient.getMinutes();
-  int resultMin = (currentTotalMin + totalMinToAdd) % 1440;
-  return formatTime(resultMin / 60, resultMin % 60);
+static const char* const SHORT_DAYS[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+static const char* const SHORT_MONTHS[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+
+long epochDayNumber(unsigned long epoch) {
+  return (long)(epoch / 86400UL);
 }
 
-String getBedTime(int h, int m, float sleepHours) {
-  int totalMinToSub = (int)(sleepHours * 60) + sysConfig.fallingAsleepMinutes;
-  int targetTotalMin = (h * 60) + m;
-  int resultMin = (targetTotalMin - totalMinToSub);
-  while (resultMin < 0) resultMin += 1440;
-  return formatTime(resultMin / 60, resultMin % 60);
+int dayOfWeekFromDayNumber(long dayNumber) {
+  return (int)((dayNumber + 4) % 7);
+}
+
+static void civilFromDays(long z, int& year, int& month, int& day) {
+  z += 719468;
+  long era = (z >= 0 ? z : z - 146096) / 146097;
+  unsigned long doe = (unsigned long)(z - era * 146097);
+  unsigned long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  unsigned long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  unsigned long mp = (5 * doy + 2) / 153;
+  day = (int)(doy - (153 * mp + 2) / 5 + 1);
+  month = (int)(mp < 10 ? mp + 3 : mp - 9);
+  year = (int)((long)yoe + era * 400 + (month <= 2 ? 1 : 0));
+}
+
+String shortDate(long dayNumber) {
+  int y, m, d;
+  civilFromDays(dayNumber, y, m, d);
+  return String(SHORT_DAYS[dayOfWeekFromDayNumber(dayNumber)]) + " " + String(d) + " " + SHORT_MONTHS[m - 1];
+}
+
+String longDate(long dayNumber) {
+  int y, m, d;
+  civilFromDays(dayNumber, y, m, d);
+  return String(daysOfWeek[dayOfWeekFromDayNumber(dayNumber)]) + " " + String(d) + " " + SHORT_MONTHS[m - 1];
+}
+
+String formatEpochTime(unsigned long epoch) {
+  unsigned long secOfDay = epoch % 86400UL;
+  return formatTime((int)(secOfDay / 3600UL), (int)((secOfDay % 3600UL) / 60UL));
 }

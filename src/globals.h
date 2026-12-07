@@ -22,12 +22,9 @@ extern NTPClient timeClient;
 
 // Application state
 extern Config sysConfig;
-extern bool alarmTriggered;
-extern bool lightTriggered;
 extern bool manualOverride;
 extern String scheduleErrorMsg;
 extern String pendingAnnounceMsg;
-extern bool blindTriggered;
 extern bool blindManualActive;
 extern int  blindManualDirection;
 extern unsigned long blindRunStartMs;
@@ -39,10 +36,7 @@ extern int  blindPositionPct;
 // One-shot alarm state
 extern OneShotAlarm oneShot;
 
-// Sleep calculator state
-extern int targetWakeH;
-extern int targetWakeM;
-extern bool showBedTimes;
+extern AlarmOverrides alarmOverrides;
 
 // Timing
 extern unsigned long lastDuckDNSUpdate;
